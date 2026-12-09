@@ -5,6 +5,7 @@ import logging
 import queue
 import threading
 import time
+from typing import Any, Callable
 import warnings
 
 import can
@@ -31,6 +32,9 @@ class ElectronicControlUnit:
         send_message=None,
         bus: can.BusABC | None = None,
         dispatch_queue_size: int = 1000,
+        *,
+        time_source: Callable[[], float] = time.monotonic,
+        start_threads: bool = True,
     ):
         """
         :param data_link_layer:
@@ -51,7 +55,15 @@ class ElectronicControlUnit:
             thread. If the queue is full when a new frame arrives the frame is
             dropped and a warning is logged (suppressed until the queue drains).
             Defaults to 1000.
+        :param time_source:
+            Callable returning current time in seconds (defaults to :func:`time.monotonic`).
+        :param start_threads:
+            Boolean flag indicating whether background threads should be spawned on
+            instantiation (defaults to True). If False, caller must step-drive the ECU via :meth:`service`.
         """
+        self._time_source = time_source
+        self._start_threads = start_threads
+
         if send_message:
             self.send_message = send_message
 
@@ -112,47 +124,47 @@ class ElectronicControlUnit:
 
         self._job_thread_end = threading.Event()
 
-        # Protocol thread: owns TP/BAM timeout management only — no user callbacks
-        logger.info("Starting ECU protocol thread")
-        self._protocol_wakeup_queue = queue.Queue()
-        self._protocol_thread = threading.Thread(
-            target=self._protocol_job_thread, name="j1939.ecu protocol_thread"
-        )
-        self._protocol_thread.daemon = True
-
-        # Timer thread: owns application cyclic callbacks only
-        logger.info("Starting ECU timer thread")
-        self._timer_wakeup_queue = queue.Queue()
-        self._timer_thread = threading.Thread(
-            target=self._timer_job_thread, name="j1939.ecu timer_thread"
-        )
-        self._timer_thread.daemon = True
-
-        # Dispatch thread: drains incoming frames from the Notifier thread and
-        # calls j1939_dll.notify() (and therefore _notify_subscribers) serially.
-        # Ordering is preserved: the queue is FIFO and the single dispatch
-        # thread processes frames serially — identical semantics to before.
-        #
-        # The queue is bounded (maxsize=dispatch_queue_size, default 1000).
-        # When full, notify() drops the incoming frame and logs a warning.
-        # The warning is suppressed after the first drop and re-emitted as a
-        # summary once the queue has room again, to avoid log flooding.
-        # Drop-tracking state is only accessed from the python-can Notifier
-        # thread (the sole caller of notify()), so no locking is required.
-        logger.info("Starting ECU dispatch thread")
+        # Dispatch queue: buffers incoming frames for serial processing
         self._dispatch_queue: queue.Queue = queue.Queue(maxsize=dispatch_queue_size)
         # Number of frames dropped since the last time the queue drained.
         self._dispatch_queue_drop_count: int = 0
         # True while the queue is at capacity and frames are being dropped.
         self._dispatch_queue_dropped: bool = False
-        self._dispatch_thread = threading.Thread(
-            target=self._dispatch_job_thread, name="j1939.ecu dispatch_thread"
-        )
-        self._dispatch_thread.daemon = True
 
-        self._protocol_thread.start()
-        self._timer_thread.start()
-        self._dispatch_thread.start()
+        if self._start_threads:
+            # Protocol thread: owns TP/BAM timeout management only — no user callbacks
+            logger.info("Starting ECU protocol thread")
+            self._protocol_wakeup_queue = queue.Queue()
+            self._protocol_thread = threading.Thread(
+                target=self._protocol_job_thread, name="j1939.ecu protocol_thread"
+            )
+            self._protocol_thread.daemon = True
+
+            # Timer thread: owns application cyclic callbacks only
+            logger.info("Starting ECU timer thread")
+            self._timer_wakeup_queue = queue.Queue()
+            self._timer_thread = threading.Thread(
+                target=self._timer_job_thread, name="j1939.ecu timer_thread"
+            )
+            self._timer_thread.daemon = True
+
+            # Dispatch thread: drains incoming frames from the Notifier thread and
+            # calls j1939_dll.notify() (and therefore _notify_subscribers) serially.
+            logger.info("Starting ECU dispatch thread")
+            self._dispatch_thread = threading.Thread(
+                target=self._dispatch_job_thread, name="j1939.ecu dispatch_thread"
+            )
+            self._dispatch_thread.daemon = True
+
+            self._protocol_thread.start()
+            self._timer_thread.start()
+            self._dispatch_thread.start()
+        else:
+            self._protocol_wakeup_queue = None
+            self._timer_wakeup_queue = None
+            self._protocol_thread = None
+            self._timer_thread = None
+            self._dispatch_thread = None
 
     def stop(self, dispatch_join_timeout: float = 3.0):
         """Stops the ECU background handling
@@ -187,17 +199,23 @@ class ElectronicControlUnit:
                 logger.exception("Error stopping dependent %r", dep)
 
         self._job_thread_end.set()
-        self._protocol_wakeup_queue.put(1)
-        self._timer_wakeup_queue.put(1)
-        self._protocol_thread.join()
-        self._timer_thread.join()
-        self._dispatch_thread.join(timeout=dispatch_join_timeout)
-        if self._dispatch_thread.is_alive():
-            logger.warning(
-                "dispatch_thread did not exit within %.1f s — a subscriber "
-                "callback may be blocking. Continuing shutdown.",
-                dispatch_join_timeout,
-            )
+        if self._start_threads:
+            if self._protocol_wakeup_queue is not None:
+                self._protocol_wakeup_queue.put(1)
+            if self._timer_wakeup_queue is not None:
+                self._timer_wakeup_queue.put(1)
+            if self._protocol_thread is not None:
+                self._protocol_thread.join()
+            if self._timer_thread is not None:
+                self._timer_thread.join()
+            if self._dispatch_thread is not None:
+                self._dispatch_thread.join(timeout=dispatch_join_timeout)
+                if self._dispatch_thread.is_alive():
+                    logger.warning(
+                        "dispatch_thread did not exit within %.1f s — a subscriber "
+                        "callback may be blocking. Continuing shutdown.",
+                        dispatch_join_timeout,
+                    )
 
     def register_dependent(self, dependent):
         """Register a helper whose ``stop()`` should be called by :meth:`stop`.
@@ -247,14 +265,15 @@ class ElectronicControlUnit:
         :param callback:
             The callback function to call
         """
-        deadline = time.monotonic() + delta_time
+        deadline = self._time_source() + delta_time
         with self._timer_events_lock:
             heapq.heappush(
                 self._timer_events,
                 (deadline, self._timer_seq, callback, cookie, delta_time),
             )
             self._timer_seq += 1
-        self._timer_wakeup_queue.put(1)
+        if self._timer_wakeup_queue is not None:
+            self._timer_wakeup_queue.put(1)
 
     def remove_timer(self, callback):
         """Removes ALL entries from the timer event list for the given callback
@@ -265,7 +284,8 @@ class ElectronicControlUnit:
         with self._timer_events_lock:
             self._timer_events = [e for e in self._timer_events if e[2] != callback]
             heapq.heapify(self._timer_events)
-        self._timer_wakeup_queue.put(1)
+        if self._timer_wakeup_queue is not None:
+            self._timer_wakeup_queue.put(1)
 
     def connect(self, *args, **kwargs):
         """Connect to CAN bus using python-can.
@@ -586,9 +606,9 @@ class ElectronicControlUnit:
         spurious ABORT messages on the bus).
         """
         while not self._job_thread_end.is_set():
-            now = time.monotonic()
+            now = self._time_source()
             next_wakeup = self.j1939_dll.async_job_thread(now)
-            time_to_sleep = next_wakeup - time.monotonic()
+            time_to_sleep = next_wakeup - self._time_source()
             if time_to_sleep > 0:
                 try:
                     self._protocol_wakeup_queue.get(True, time_to_sleep)
@@ -603,7 +623,7 @@ class ElectronicControlUnit:
         Callbacks returning True are rescheduled; returning False are removed.
         """
         while not self._job_thread_end.is_set():
-            now = time.monotonic()
+            now = self._time_source()
             next_wakeup = now + 5.0
 
             with self._timer_events_lock:
@@ -633,7 +653,7 @@ class ElectronicControlUnit:
                 if self._timer_events:
                     next_wakeup = self._timer_events[0][0]
 
-            time_to_sleep = next_wakeup - time.monotonic()
+            time_to_sleep = next_wakeup - self._time_source()
             if time_to_sleep > 0:
                 try:
                     self._timer_wakeup_queue.get(True, time_to_sleep)
@@ -646,7 +666,68 @@ class ElectronicControlUnit:
         Called by the DLL (j1939_21/j1939_22) when TP state changes require
         immediate re-evaluation of protocol deadlines.
         """
-        self._protocol_wakeup_queue.put(1)
+        if self._protocol_wakeup_queue is not None:
+            self._protocol_wakeup_queue.put(1)
+
+    def service(self, now: float) -> None:
+        """Step-drive the ECU event processing in a single simulation step.
+
+        Executes in the following strict order:
+        1. Drains all queued incoming CAN messages from the dispatch queue into
+           the J1939 DLL (j1939_dll.notify).
+        2. Advances transport-protocol and async state via
+           j1939_dll.async_job_thread(now).
+        3. Evaluates and fires all application timer callbacks due at or before `now`
+           in strict deadline order, rescheduling recurring timers that return True.
+
+        Note:
+            Transport-protocol clocks (j1939_21.py / j1939_22.py) currently retain
+            internal wall-clock time sources. In this thin-slice, multi-packet
+            transfers (TP/BAM) and DM14 transfers stay on wall-clock time internally.
+            Zero-DTC steady state contains only single-frame PGNs and single-frame DM1.
+
+        :param now: Current simulation time in seconds.
+        :raises RuntimeError: If called when background threads are running (start_threads=True).
+        """
+        if self._start_threads or (
+            (self._protocol_thread is not None and self._protocol_thread.is_alive())
+            or (self._timer_thread is not None and self._timer_thread.is_alive())
+            or (self._dispatch_thread is not None and self._dispatch_thread.is_alive())
+        ):
+            raise RuntimeError(
+                "service() cannot be invoked when background threads are running"
+            )
+
+        # 1. Drain all queued incoming CAN messages from the dispatch queue into the J1939 DLL
+        while True:
+            try:
+                can_id, data, timestamp = self._dispatch_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.j1939_dll.notify(can_id, data, timestamp)
+
+        # 2. Advance transport-protocol and async state
+        self.j1939_dll.async_job_thread(now)
+
+        # 3. Evaluate and fire all application timer callbacks due at or before `now` in strict deadline order
+        with self._timer_events_lock:
+            while self._timer_events and self._timer_events[0][0] <= now:
+                deadline, seq, cb, cookie, delta = heapq.heappop(self._timer_events)
+                logger.debug("Deadline for timer event reached")
+                try:
+                    reschedule = cb(cookie) is True
+                except Exception:
+                    logger.exception("Timer callback failed: %r", cb)
+                    reschedule = False
+                if reschedule:
+                    new_deadline = deadline + delta
+                    while new_deadline < now:
+                        new_deadline += delta
+                    heapq.heappush(
+                        self._timer_events,
+                        (new_deadline, self._timer_seq, cb, cookie, delta),
+                    )
+                    self._timer_seq += 1
 
     def _notify_subscribers(self, priority, pgn, sa, dest, timestamp, data):
         """Feed incoming message to subscribers.

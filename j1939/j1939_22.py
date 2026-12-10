@@ -354,7 +354,14 @@ class J1939_22:
             self.__send_message(mid.can_id, True, data, fd_format=True)
 
 
+    def has_active_transfers(self) -> bool:
+        """Return True if any transport protocol or multi-PG receive or send buffers are active."""
+        return bool(self._rcv_buffer or self._snd_buffer or self._multi_pg_snd_buffer)
+
     def async_job_thread(self, now):
+        # Fast path: if no active TP receive, send, or multi-PG buffers, return immediately
+        if not self._rcv_buffer and not self._snd_buffer and not self._multi_pg_snd_buffer:
+            return now + 5.0
 
         next_wakeup = now + 5.0 # wakeup in 5 seconds
 

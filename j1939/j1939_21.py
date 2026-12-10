@@ -170,7 +170,14 @@ class J1939_21:
         return True
 
 
+    def has_active_transfers(self) -> bool:
+        """Return True if any transport protocol receive or send buffers are active."""
+        return bool(self._rcv_buffer or self._snd_buffer)
+
     def async_job_thread(self, now):
+        # Fast path: if no active TP receive or send buffers, return immediately
+        if not self._rcv_buffer and not self._snd_buffer:
+            return now + 5.0
 
         next_wakeup = now + 5.0 # wakeup in 5 seconds
 

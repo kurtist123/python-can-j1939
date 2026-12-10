@@ -669,6 +669,10 @@ class ElectronicControlUnit:
         if self._protocol_wakeup_queue is not None:
             self._protocol_wakeup_queue.put(1)
 
+    def has_active_transfers(self) -> bool:
+        """Return True if the underlying DLL has any active transport protocol transfers."""
+        return self.j1939_dll.has_active_transfers()
+
     def service(self, now: float) -> None:
         """Step-drive the ECU event processing in a single simulation step.
 
@@ -699,35 +703,37 @@ class ElectronicControlUnit:
             )
 
         # 1. Drain all queued incoming CAN messages from the dispatch queue into the J1939 DLL
-        while True:
-            try:
-                can_id, data, timestamp = self._dispatch_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.j1939_dll.notify(can_id, data, timestamp)
+        if not self._dispatch_queue.empty():
+            while True:
+                try:
+                    can_id, data, timestamp = self._dispatch_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self.j1939_dll.notify(can_id, data, timestamp)
 
         # 2. Advance transport-protocol and async state
         self.j1939_dll.async_job_thread(now)
 
         # 3. Evaluate and fire all application timer callbacks due at or before `now` in strict deadline order
         with self._timer_events_lock:
-            while self._timer_events and self._timer_events[0][0] <= now:
-                deadline, seq, cb, cookie, delta = heapq.heappop(self._timer_events)
-                logger.debug("Deadline for timer event reached")
-                try:
-                    reschedule = cb(cookie) is True
-                except Exception:
-                    logger.exception("Timer callback failed: %r", cb)
-                    reschedule = False
-                if reschedule:
-                    new_deadline = deadline + delta
-                    while new_deadline < now:
-                        new_deadline += delta
-                    heapq.heappush(
-                        self._timer_events,
-                        (new_deadline, self._timer_seq, cb, cookie, delta),
-                    )
-                    self._timer_seq += 1
+            if self._timer_events and self._timer_events[0][0] <= now:
+                while self._timer_events and self._timer_events[0][0] <= now:
+                    deadline, seq, cb, cookie, delta = heapq.heappop(self._timer_events)
+                    logger.debug("Deadline for timer event reached")
+                    try:
+                        reschedule = cb(cookie) is True
+                    except Exception:
+                        logger.exception("Timer callback failed: %r", cb)
+                        reschedule = False
+                    if reschedule:
+                        new_deadline = deadline + delta
+                        while new_deadline < now:
+                            new_deadline += delta
+                        heapq.heappush(
+                            self._timer_events,
+                            (new_deadline, self._timer_seq, cb, cookie, delta),
+                        )
+                        self._timer_seq += 1
 
     def _notify_subscribers(self, priority, pgn, sa, dest, timestamp, data):
         """Feed incoming message to subscribers.

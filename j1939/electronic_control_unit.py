@@ -694,6 +694,29 @@ class ElectronicControlUnit:
         """Set or replace the wait_until provider callable."""
         self._custom_wait_until = wait_until
 
+    def set_time_source(
+        self,
+        time_source: Callable[[], float],
+        *,
+        rebase_timers: bool = True,
+    ) -> None:
+        """Replace the clock callable, optionally rebasing pending timer deadlines.
+
+        :param time_source: Zero-argument callable returning monotonic time in seconds.
+        :param rebase_timers: When True, preserve each pending timer's remaining
+            delay relative to the new clock instead of keeping old-clock deadlines.
+        """
+        with self._timer_events_lock:
+            old_now = self._time_source()
+            self._time_source = time_source
+            if rebase_timers and self._timer_events:
+                new_now = time_source()
+                self._timer_events = [
+                    (new_now + max(0.0, deadline - old_now), seq, cb, cookie, delta)
+                    for deadline, seq, cb, cookie, delta in self._timer_events
+                ]
+                heapq.heapify(self._timer_events)
+
     def _default_wait_until(
         self, predicate: Callable[[], bool], timeout: float
     ) -> bool:

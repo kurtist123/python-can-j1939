@@ -564,6 +564,31 @@ def test_ca_wait_until_delegates_to_ecu():
         fixture.stop()
 
 
+def test_set_time_source_rebases_pending_timers():
+    """set_time_source(rebase_timers=True) preserves remaining delay on new clock."""
+    now = [100.0]
+    new_now = [0.0]
+    ecu = j1939.ElectronicControlUnit(
+        send_message=lambda *_a, **_k: None,
+        time_source=lambda: now[0],
+        start_threads=False,
+    )
+    fired = []
+    try:
+        ecu.add_timer(0.5, lambda _cookie: fired.append(new_now[0]) or False)
+        now[0] = 100.2
+
+        ecu.set_time_source(lambda: new_now[0], rebase_timers=True)
+
+        ecu.service(0.29)
+        assert fired == []
+        new_now[0] = 0.31
+        ecu.service(0.31)
+        assert fired == [0.31]
+    finally:
+        ecu.stop()
+
+
 def test_ecu_set_wait_until_provider():
     """ecu.set_wait_until() updates custom wait_until provider dynamically."""
     custom_calls = []

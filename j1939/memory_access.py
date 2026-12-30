@@ -18,19 +18,31 @@ class DMState(Enum):
 
 
 class MemoryAccess:
-    def __init__(self, ca: j1939.ControllerApplication) -> None:
+    def __init__(
+        self,
+        ca: j1939.ControllerApplication,
+        *,
+        start_threads: bool | None = None,
+    ) -> None:
         """
         Makes an overarching Memory access class
 
         Spawns a background servicer thread tied to the lifetime of this
-        instance. Call :meth:`stop` (or use the instance as a context
-        manager) when done. The instance is also registered as a dependent
-        of the parent ECU, so ``ecu.stop()`` will cascade and tear this
-        instance down automatically.
+        instance (when start_threads is True). Call :meth:`stop` (or use the
+        instance as a context manager) when done. The instance is also registered
+        as a dependent of the parent ECU, so ``ecu.stop()`` will cascade and
+        tear this instance down automatically.
 
         :param ca: Controller Application
+        :param start_threads: Boolean flag indicating whether background thread
+            should be spawned. If None, inherited from parent ECU's start_threads.
         """
         self._ca = ca
+        if start_threads is not None:
+            self._start_threads = start_threads
+        else:
+            self._start_threads = getattr(getattr(ca, "_ecu", None), "_start_threads", True)
+
         self.query = j1939.Dm14Query(ca)
         self.server = j1939.DM14Server(ca)
         self._proceed_event = threading.Event()
@@ -43,12 +55,17 @@ class MemoryAccess:
         self._stopped = False
         self._stop_lock = threading.Lock()
         self._job_thread_end = threading.Event()
-        self._job_thread = threading.Thread(target=self._servicer, name='j1939.memory_access servicer_thread')
-        # A thread can be flagged as a "daemon thread". The significance of
-        # this flag is that the entire Python program exits when only daemon
-        # threads are left.
-        self._job_thread.daemon = True
-        self._job_thread.start()
+        if self._start_threads:
+            self._job_thread = threading.Thread(
+                target=self._servicer, name='j1939.memory_access servicer_thread'
+            )
+            # A thread can be flagged as a "daemon thread". The significance of
+            # this flag is that the entire Python program exits when only daemon
+            # threads are left.
+            self._job_thread.daemon = True
+            self._job_thread.start()
+        else:
+            self._job_thread = None
 
         # Register with the parent ECU so ecu.stop() cascades to this instance.
         # Done after the thread has started so a failed registration during
@@ -79,7 +96,7 @@ class MemoryAccess:
         self._job_thread_end.set()
         self._proceed_event.set()
 
-        if self._job_thread.is_alive():
+        if self._job_thread is not None and self._job_thread.is_alive():
             self._job_thread.join(timeout=timeout)
 
         # Best-effort cleanup of the CA-level subscription. If the CA/ECU
@@ -106,16 +123,33 @@ class MemoryAccess:
         return False
 
     def __del__(self):
-        # Defensive backstop only. The primary cleanup paths are explicit
-        # stop() / context-manager exit / ecu.stop() cascade. Guard against
-        # partial __init__ (where _job_thread may not exist) and swallow all
-        # exceptions per the __del__ contract.
+        # Defensive backstop only. Guard against partial __init__ and call stop() if not already stopped.
         try:
-            if getattr(self, '_job_thread', None) is None:
-                return
-            self.stop()
+            if not getattr(self, "_stopped", True):
+                self.stop()
         except Exception:
             pass
+
+    def _process_proceed(self) -> None:
+        """Execute pending proceed event synchronously."""
+        if self._proceed_event.is_set() and self.state == DMState.WAIT_RESPONSE:
+            self._proceed_event.clear()
+            if self._notify_query_received is not None:
+                self._notify_query_received()
+
+    @property
+    def is_threaded(self) -> bool:
+        """Return True if background thread handling is enabled or thread is active."""
+        return bool(self._start_threads or (self._job_thread is not None and self._job_thread.is_alive()))
+
+    def service(self, now: float | None = None) -> None:
+        """Synchronously service memory access in step-driven mode.
+
+        :raises RuntimeError: If called when background threads are running (start_threads=True).
+        """
+        if self.is_threaded:
+            raise RuntimeError("service() cannot be invoked when background threads are running")
+        self._process_proceed()
 
     def _servicer(self):
         """
@@ -127,10 +161,8 @@ class MemoryAccess:
             triggered = self._proceed_event.wait(timeout=1.0)
             if self._job_thread_end.is_set():
                 return
-            if triggered and self.state == DMState.WAIT_RESPONSE:
-                self._proceed_event.clear()
-                if self._notify_query_received is not None:
-                    self._notify_query_received()  # notify incoming request
+            if triggered:
+                self._process_proceed()
 
 
     def _handle_error(self, priority: int, pgn: int, sa: int, timestamp: int, data: bytearray, error_code: int) -> None:

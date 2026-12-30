@@ -34,6 +34,7 @@ class ElectronicControlUnit:
         dispatch_queue_size: int = 1000,
         *,
         time_source: Callable[[], float] = time.monotonic,
+        wait_until: Callable[[Callable[[], bool], float], bool] | None = None,
         start_threads: bool = True,
     ):
         """
@@ -57,11 +58,14 @@ class ElectronicControlUnit:
             Defaults to 1000.
         :param time_source:
             Callable returning current time in seconds (defaults to :func:`time.monotonic`).
+        :param wait_until:
+            Optional provider callable implementing (predicate, timeout) -> bool for step-driven / virtual time wait loops.
         :param start_threads:
             Boolean flag indicating whether background threads should be spawned on
             instantiation (defaults to True). If False, caller must step-drive the ECU via :meth:`service`.
         """
         self._time_source = time_source
+        self._custom_wait_until = wait_until
         self._start_threads = start_threads
 
         if send_message:
@@ -673,6 +677,43 @@ class ElectronicControlUnit:
         """Return True if the underlying DLL has any active transport protocol transfers."""
         return self.j1939_dll.has_active_transfers()
 
+    def wait_until(self, predicate: Callable[[], bool], timeout: float) -> bool:
+        """Wait until `predicate` returns True or `timeout` seconds have elapsed.
+
+        :param predicate: Zero-argument callable returning a bool indicating condition satisfaction.
+        :param timeout: Maximum seconds to wait (virtual or wall-clock depending on provider).
+        :return: True if predicate returned True before timeout, False otherwise.
+        """
+        if self._custom_wait_until is not None:
+            return self._custom_wait_until(predicate, timeout)
+        return self._default_wait_until(predicate, timeout)
+
+    def set_wait_until(
+        self, wait_until: Callable[[Callable[[], bool], float], bool] | None
+    ) -> None:
+        """Set or replace the wait_until provider callable."""
+        self._custom_wait_until = wait_until
+
+    def _default_wait_until(
+        self, predicate: Callable[[], bool], timeout: float
+    ) -> bool:
+        """Default wall-clock polling implementation of wait_until."""
+        if predicate():
+            return True
+        if timeout <= 0:
+            return False
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 0.005))
+            if predicate():
+                return True
+
+        return bool(predicate())
+
     def service(self, now: float) -> None:
         """Step-drive the ECU event processing in a single simulation step.
 
@@ -681,14 +722,17 @@ class ElectronicControlUnit:
            the J1939 DLL (j1939_dll.notify).
         2. Advances transport-protocol and async state via
            j1939_dll.async_job_thread(now).
-        3. Evaluates and fires all application timer callbacks due at or before `now`
+        3. Processes registered step-driven dependents (such as MemoryAccess)
+           outside the lock.
+        4. Evaluates and fires all application timer callbacks due at or before `now`
            in strict deadline order, rescheduling recurring timers that return True.
 
         Note:
-            Transport-protocol clocks (j1939_21.py / j1939_22.py) currently retain
-            internal wall-clock time sources. In this thin-slice, multi-packet
-            transfers (TP/BAM) and DM14 transfers stay on wall-clock time internally.
-            Zero-DTC steady state contains only single-frame PGNs and single-frame DM1.
+            Single-frame DM14/15/16 memory access queries (transfers up to 7 data bytes)
+            are supported in step-driven mode without wall-clock blocking when using custom
+            time_source and wait_until. Multi-packet transport protocol transfers (BAM,
+            RTS/CTS) are NOT supported on simulated clocks and retain internal wall-clock
+            time sources.
 
         :param now: Current simulation time in seconds.
         :raises RuntimeError: If called when background threads are running (start_threads=True).
@@ -714,7 +758,34 @@ class ElectronicControlUnit:
         # 2. Advance transport-protocol and async state
         self.j1939_dll.async_job_thread(now)
 
-        # 3. Evaluate and fire all application timer callbacks due at or before `now` in strict deadline order
+        # 3. Process step-driven dependents
+        with self._dependents_lock:
+            dependents = list(self._dependents)
+
+        for dep in dependents:
+            try:
+                # Skip threaded dependents (e.g. MemoryAccess with start_threads=True)
+                is_threaded = getattr(dep, "is_threaded", None)
+                if callable(is_threaded):
+                    if is_threaded():
+                        continue
+                elif bool(is_threaded):
+                    continue
+
+                if getattr(dep, "_start_threads", False):
+                    continue
+
+                job_thread = getattr(dep, "_job_thread", None)
+                if job_thread is not None and getattr(job_thread, "is_alive", lambda: False)():
+                    continue
+
+                service_fn = getattr(dep, "service", None)
+                if callable(service_fn):
+                    service_fn(now)
+            except Exception:
+                logger.exception("Error servicing dependent %r", dep)
+
+        # 4. Evaluate and fire all application timer callbacks due at or before `now` in strict deadline order
         with self._timer_events_lock:
             if self._timer_events and self._timer_events[0][0] <= now:
                 while self._timer_events and self._timer_events[0][0] <= now:

@@ -285,15 +285,31 @@ class Dm14Query:
         self._send_dm14(self.user_level)
         self.state = QueryState.WAIT_FOR_SEED
         # wait for operation completed DM15 message
+        # Wait until either data or exception is present
+        self._ca.wait_until(
+            lambda: not self.data_queue.empty() or not self.exception_queue.empty(),
+            max_timeout,
+        )
+
+        # 1. Drain data_queue first using non-blocking get_nowait
         raw_bytes = None
-        try:
-            raw_bytes = self.data_queue.get(block=True, timeout=max_timeout)
-        except queue.Empty:
-            if self.state is QueryState.WAIT_FOR_SEED:
-                raise RuntimeError("No response from server")
-            pass
-        for _ in range(self.exception_queue.qsize()):
-            raise self.exception_queue.get(block=False, timeout=max_timeout)
+        if not self.data_queue.empty():
+            try:
+                raw_bytes = self.data_queue.get_nowait()
+            except queue.Empty:
+                pass
+
+        # 2. Drain and raise any exception from exception_queue
+        while not self.exception_queue.empty():
+            try:
+                raise self.exception_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        # 3. Check for timeout / missing response
+        if raw_bytes is None and self.state is QueryState.WAIT_FOR_SEED:
+            raise RuntimeError("No response from server")
+
         if raw_bytes:
             if self.return_raw_bytes:
                 return raw_bytes
@@ -331,14 +347,30 @@ class Dm14Query:
         self._send_dm14(self.user_level)
         self.state = QueryState.WAIT_FOR_SEED
         # wait for operation completed DM15 message
-        try:
-            self.data_queue.get(block=True, timeout=max_timeout)
-            for _ in range(self.exception_queue.qsize()):
-                raise self.exception_queue.get(block=False, timeout=max_timeout)
-        except queue.Empty:
-            if self.state is QueryState.WAIT_FOR_SEED:
-                raise RuntimeError("No response from server")
-            pass  # expect empty queue for write
+        self._ca.wait_until(
+            lambda: not self.data_queue.empty() or not self.exception_queue.empty(),
+            max_timeout,
+        )
+
+        # 1. Drain data_queue first using non-blocking get_nowait
+        drained_data = False
+        if not self.data_queue.empty():
+            try:
+                self.data_queue.get_nowait()
+                drained_data = True
+            except queue.Empty:
+                pass
+
+        # 2. Drain and raise any exception from exception_queue
+        while not self.exception_queue.empty():
+            try:
+                raise self.exception_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        # 3. Check for timeout / missing response
+        if not drained_data and self.state is QueryState.WAIT_FOR_SEED:
+            raise RuntimeError("No response from server")
 
     def set_seed_key_algorithm(self, algorithm: Callable[[int], int]) -> None:
         """

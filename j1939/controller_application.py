@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Callable
 
 import j1939
 
@@ -153,6 +154,13 @@ class ControllerApplication:
             The object previously passed to :meth:`register_dependent`.
         """
         self._ecu_ref.unregister_dependent(dependent)
+
+    def wait_until(self, predicate: Callable[[], bool], timeout: float) -> bool:
+        """Wait until predicate returns True or timeout expires.
+
+        Delegates to the associated ECU's wait_until provider.
+        """
+        return self._ecu_ref.wait_until(predicate, timeout)
 
     def start(self, claim_delay=0.5):
         """Starts the CA
